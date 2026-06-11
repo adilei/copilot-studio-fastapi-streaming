@@ -1,0 +1,16 @@
+# Secrets & local config
+.env
+.env.*
+!.env.TEMPLATE
+
+# MSAL token cache
+token_cache.bin
+*.bin
+
+# Python
+venv/
+__pycache__/
+*.pyc
+
+# OS
+.DS_Store

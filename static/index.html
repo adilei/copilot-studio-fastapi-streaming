@@ -1,0 +1,180 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>Copilot Studio Streaming Chat</title>
+  <style>
+    * { box-sizing: border-box; margin: 0; padding: 0; }
+    body { font-family: system-ui, sans-serif; max-width: 720px; margin: 0 auto; padding: 1rem; }
+    h2 { margin-bottom: 1rem; }
+    #messages { height: 65vh; overflow-y: auto; border: 1px solid #ccc; border-radius: 8px; padding: 1rem; margin-bottom: 1rem; }
+    .msg { margin-bottom: .75rem; white-space: pre-wrap; }
+    .msg.bot { color: #1a1a1a; }
+    .msg.user { color: #0066cc; text-align: right; }
+    .msg.status { color: #888; font-style: italic; font-size: .85rem; }
+    .suggested-actions { display: flex; gap: .5rem; flex-wrap: wrap; margin-top: .5rem; }
+    .suggested-actions button { padding: .25rem .75rem; border: 1px solid #0066cc; border-radius: 4px; background: white; color: #0066cc; cursor: pointer; }
+    #input-row { display: flex; gap: .5rem; }
+    #input-row input { flex: 1; padding: .5rem; border: 1px solid #ccc; border-radius: 4px; }
+    #input-row button { padding: .5rem 1rem; background: #0066cc; color: white; border: none; border-radius: 4px; cursor: pointer; }
+    #input-row button:disabled { opacity: .5; }
+  </style>
+</head>
+<body>
+  <h2>Copilot Studio Streaming Chat</h2>
+  <div id="messages"></div>
+  <div id="input-row">
+    <input id="input" type="text" placeholder="Type a message..." disabled />
+    <button id="send" disabled>Send</button>
+  </div>
+
+  <script>
+    const $messages = document.getElementById('messages');
+    const $input = document.getElementById('input');
+    const $send = document.getElementById('send');
+
+    let conversationId = null;
+
+    function appendMsg(text, cls) {
+      const div = document.createElement('div');
+      div.className = 'msg ' + cls;
+      div.textContent = text;
+      $messages.appendChild(div);
+      $messages.scrollTop = $messages.scrollHeight;
+      return div;
+    }
+
+    async function readSSE(response, onEvent) {
+      const reader = response.body.getReader();
+      const decoder = new TextDecoder();
+      let buffer = '';
+      let currentEvent = 'message';
+
+      while (true) {
+        const { done, value } = await reader.read();
+        if (done) break;
+        buffer += decoder.decode(value, { stream: true });
+
+        const lines = buffer.split('\n');
+        buffer = lines.pop();
+
+        for (const line of lines) {
+          if (line.startsWith('event: ')) {
+            currentEvent = line.slice(7).trim();
+          } else if (line.startsWith('data: ')) {
+            try { onEvent(currentEvent, JSON.parse(line.slice(6))); } catch {}
+            currentEvent = 'message';
+          }
+        }
+      }
+    }
+
+    function renderSuggestedActions(activity) {
+      const actions = activity.suggested_actions?.actions;
+      if (!actions?.length) return;
+      const row = document.createElement('div');
+      row.className = 'suggested-actions';
+      for (const a of actions) {
+        const btn = document.createElement('button');
+        btn.textContent = a.title || a.text;
+        btn.onclick = () => sendMessage(a.title || a.text);
+        row.appendChild(btn);
+      }
+      $messages.appendChild(row);
+      $messages.scrollTop = $messages.scrollHeight;
+    }
+
+    async function streamRequest(url, options = {}) {
+      const resp = await fetch(url, {
+        ...options,
+        headers: { 'Content-Type': 'application/json', ...(options.headers || {}) },
+      });
+
+      if (!resp.ok) {
+        appendMsg(`Error: ${resp.status} ${await resp.text()}`, 'status');
+        return;
+      }
+
+      // Bubbles are keyed by the activity's streamId. Delta chunks append to
+      // their stream's bubble; the matching `final` message finalizes the same
+      // bubble in place. Messages without an open stream become new bubbles.
+      // No content heuristics — routing is driven entirely by streamId.
+      const streams = new Map();
+
+      await readSSE(resp, (event, activity) => {
+        const channelData = activity.channel_data || {};
+        const streamId = channelData.streamId;
+
+        if (activity.conversation?.id) {
+          conversationId = activity.conversation.id;
+        }
+
+        switch (event) {
+          case 'delta': {
+            if (streamId == null) break; // stream-control frame, no target stream
+            let div = streams.get(streamId);
+            if (!div) {
+              div = appendMsg('', 'bot');
+              streams.set(streamId, div);
+            }
+            div.textContent += activity.text || '';
+            $messages.scrollTop = $messages.scrollHeight;
+            break;
+          }
+
+          case 'informative':
+            appendMsg(activity.text || '...', 'status');
+            break;
+
+          case 'message': {
+            const open = streamId != null ? streams.get(streamId) : undefined;
+            let div;
+            if (open) {
+              // Finalize the streamed bubble with the authoritative full text.
+              div = open;
+              div.textContent = activity.text ?? div.textContent;
+              streams.delete(streamId);
+            } else {
+              div = appendMsg(activity.text || '', 'bot');
+            }
+            renderSuggestedActions(activity);
+            $messages.scrollTop = $messages.scrollHeight;
+            break;
+          }
+        }
+      });
+    }
+
+    async function startConversation() {
+      appendMsg('Starting conversation...', 'status');
+      await streamRequest('/api/conversations', { method: 'POST' });
+      if (conversationId) {
+        $input.disabled = false;
+        $send.disabled = false;
+        appendMsg(`Connected`, 'status');
+        $input.focus();
+      }
+    }
+
+    async function sendMessage(text) {
+      if (!conversationId || !text) return;
+      appendMsg(text, 'user');
+      $input.value = '';
+      $send.disabled = true;
+      await streamRequest(`/api/conversations/${encodeURIComponent(conversationId)}/messages`, {
+        method: 'POST',
+        body: JSON.stringify({ text }),
+      });
+      $send.disabled = false;
+      $input.focus();
+    }
+
+    $send.onclick = () => sendMessage($input.value.trim());
+    $input.addEventListener('keydown', e => { if (e.key === 'Enter') $send.click(); });
+
+    // Auto-start conversation on page load
+    startConversation();
+  </script>
+</body>
+</html>

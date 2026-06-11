@@ -1,0 +1,6 @@
+fastapi
+uvicorn[standard]
+python-dotenv
+msal
+microsoft-agents-copilotstudio-client
+microsoft-agents-authentication-msal
